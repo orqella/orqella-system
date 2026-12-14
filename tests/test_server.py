@@ -3,10 +3,14 @@ from __future__ import annotations
 import copy
 import json
 import os
+import plistlib
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -157,6 +161,249 @@ class ServicesCacheTests(unittest.TestCase):
         with mock.patch.object(server, "services_snapshot", return_value=value) as snapshot:
             server.services_snapshot_cached("user")
         snapshot.assert_called_once_with("user")
+
+
+class VramTests(unittest.TestCase):
+    def setUp(self) -> None:
+        server.invalidate_vram_cache()
+
+    def tearDown(self) -> None:
+        server.invalidate_vram_cache()
+
+    def test_parse_nvidia_smi(self) -> None:
+        text = (
+            "NVIDIA GeForce RTX 5090, 32607, 973\n"
+            "NVIDIA A100-SXM4-80GB, 81920, [N/A]\n"
+        )
+        devices = server._parse_nvidia_smi(text)
+        self.assertEqual(len(devices), 2)
+        self.assertEqual(devices[0]["name"], "NVIDIA GeForce RTX 5090")
+        self.assertEqual(devices[0]["total"], 32607 * server.MIB)
+        self.assertEqual(devices[0]["used"], 973 * server.MIB)
+        self.assertAlmostEqual(devices[0]["percent"], 3.0, places=1)
+        self.assertEqual(devices[1]["total"], 81920 * server.MIB)
+        self.assertIsNone(devices[1]["used"])
+        self.assertIsNone(devices[1]["percent"])
+
+    def test_linux_sysfs_vram_discovers_cards_and_skips_nvidia(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            card = root / "card0" / "device"
+            card.mkdir(parents=True)
+            (card / "mem_info_vram_total").write_text(str(1024 ** 3), encoding="utf-8")
+            (card / "mem_info_vram_used").write_text(str(256 * 1024 ** 2), encoding="utf-8")
+            (card / "product_name").write_text("Radeon RX 7900 XTX", encoding="utf-8")
+            (root / "card0-DP-1").mkdir()
+            nvidia = root / "card1" / "device"
+            nvidia.mkdir(parents=True)
+            (nvidia / "mem_info_vram_total").write_text(str(2 * 1024 ** 3), encoding="utf-8")
+            (nvidia / "mem_info_vram_used").write_text(str(1024 ** 3), encoding="utf-8")
+            (nvidia / "uevent").write_text("DRIVER=nvidia\n", encoding="utf-8")
+
+            devices = server._linux_sysfs_vram(root, skip_nvidia=True)
+            self.assertEqual(len(devices), 1)
+            self.assertEqual(devices[0]["name"], "Radeon RX 7900 XTX")
+            self.assertEqual(devices[0]["total"], 1024 ** 3)
+            self.assertEqual(devices[0]["percent"], 25.0)
+            self.assertEqual(devices[0]["source"], "sysfs")
+
+            including_nvidia = server._linux_sysfs_vram(root, skip_nvidia=False)
+            self.assertEqual(len(including_nvidia), 2)
+            self.assertEqual(including_nvidia[1]["name"], "nvidia (card1)")
+
+    def test_linux_sysfs_uses_lspci_name_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            card = Path(tmp) / "card0" / "device"
+            card.mkdir(parents=True)
+            (card / "mem_info_vram_total").write_text(str(1024 ** 3), encoding="utf-8")
+            (card / "uevent").write_text(
+                "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:03:00.0\n", encoding="utf-8"
+            )
+            calls = []
+
+            def fake_run(cmd, timeout=10.0, **kwargs):
+                calls.append((cmd, kwargs))
+                return (
+                    0,
+                    '03:00.0 "VGA compatible controller" "AMD" "Navi 31 [Radeon RX 7900 XTX]" -p00\n',
+                    "",
+                )
+
+            with (
+                mock.patch.object(server, "have", return_value=True),
+                mock.patch.object(server, "run", side_effect=fake_run),
+            ):
+                devices = server._linux_sysfs_vram(tmp)
+            self.assertEqual(devices[0]["name"], "Navi 31 [Radeon RX 7900 XTX]")
+            self.assertIsNone(devices[0]["used"])
+            self.assertEqual(calls[0][0], ["lspci", "-s", "0000:03:00.0", "-mm"])
+            self.assertEqual(calls[0][1]["env"].get("LC_ALL"), "C")
+
+    def test_parse_ioreg_accelerators(self) -> None:
+        payload = [
+            {
+                "model": "Apple M3 Max",
+                "PerformanceStatistics": {"InUseSysMemoryBytes": 2 * 1024 ** 3},
+            },
+            {
+                "IOClass": "AMDAccelerator",
+                "PerformanceStatistics": {
+                    "vramTotalBytes": 8 * 1024 ** 3,
+                    "vramUsedBytes": 1 * 1024 ** 3,
+                },
+            },
+        ]
+        devices = server._parse_ioreg_accelerators(
+            plistlib.dumps(payload), unified_total=16 * 1024 ** 3
+        )
+        self.assertEqual(len(devices), 2)
+        by_name = {device["name"]: device for device in devices}
+        self.assertEqual(by_name["Apple M3 Max"]["kind"], "unified")
+        self.assertEqual(by_name["Apple M3 Max"]["total"], 16 * 1024 ** 3)
+        self.assertEqual(by_name["Apple M3 Max"]["used"], 2 * 1024 ** 3)
+        self.assertEqual(by_name["AMDAccelerator"]["kind"], "dedicated")
+        self.assertEqual(by_name["AMDAccelerator"]["percent"], 12.5)
+        self.assertEqual(server._parse_ioreg_accelerators(b"not a plist"), [])
+
+    def test_parse_macos_displays_json(self) -> None:
+        text = json.dumps({
+            "SPDisplaysDataType": [
+                {"_name": "Apple M3 Pro", "spdisplays_vram": "18 GB"},
+                {"sppci_model": "Radeon Pro 5500M", "spdisplays_vram": "4096 MB"},
+            ]
+        })
+        devices = server._parse_macos_displays_json(text)
+        self.assertEqual(len(devices), 2)
+        self.assertEqual(devices[0]["name"], "Apple M3 Pro")
+        self.assertEqual(devices[0]["total"], 18 * 1024 ** 3)
+        self.assertIsNone(devices[0]["used"])
+        self.assertEqual(devices[1]["total"], 4096 * 1024 ** 2)
+        self.assertEqual(devices[1]["source"], "system_profiler")
+
+    def test_parse_windows_vram_json(self) -> None:
+        payload = {
+            "devices": [
+                {"name": "Intel(R) UHD Graphics", "total": 8 * 1024 ** 3, "used": None},
+            ],
+            "aggregateUsed": 512 * 1024 ** 2,
+        }
+        devices = server._parse_windows_vram_json(json.dumps(payload))
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0]["used"], 512 * 1024 ** 2)
+        self.assertEqual(devices[0]["source"], "windows-perfcounter")
+
+        multi = {
+            "devices": [
+                {"name": "Intel(R) UHD Graphics", "total": 8 * 1024 ** 3, "used": None},
+                {"name": "AMD Radeon RX 7800", "total": 16 * 1024 ** 3, "used": None},
+            ],
+            "aggregateUsed": 2 * 1024 ** 3,
+        }
+        devices = server._parse_windows_vram_json(json.dumps(multi))
+        self.assertEqual(len(devices), 2)
+        self.assertTrue(all(device["used"] is None for device in devices))
+
+    def test_vram_snapshot_merges_sources_and_uses_cache(self) -> None:
+        nvidia = [
+            server._clean_vram_device(
+                "NVIDIA GeForce RTX 5090", 1024 ** 3, 32 * 1024 ** 3, "nvidia-smi"
+            )
+        ]
+        sysfs = [
+            server._clean_vram_device(
+                "Raphael [Radeon 610M]", 256 * 1024 ** 2, 512 * 1024 ** 2, "sysfs"
+            )
+        ]
+        with (
+            mock.patch.object(server, "IS_LINUX", True),
+            mock.patch.object(server, "IS_MACOS", False),
+            mock.patch.object(server, "IS_WINDOWS", False),
+            mock.patch.object(server, "_nvidia_smi_vram", return_value=nvidia) as nvidia_mock,
+            mock.patch.object(server, "_linux_sysfs_vram", return_value=sysfs) as sysfs_mock,
+            mock.patch.object(server.time, "monotonic", return_value=100.0),
+        ):
+            first = server.vram_snapshot(force=True)
+            second = server.vram_snapshot()
+        self.assertIs(first, second)
+        nvidia_mock.assert_called_once()
+        sysfs_mock.assert_called_once_with(skip_nvidia=True)
+        self.assertTrue(first["available"])
+        self.assertEqual([device["name"] for device in first["devices"]], [
+            "NVIDIA GeForce RTX 5090",
+            "Raphael [Radeon 610M]",
+        ])
+        self.assertEqual(first["total"], 32 * 1024 ** 3 + 512 * 1024 ** 2)
+        self.assertEqual(first["used"], 1024 ** 3 + 256 * 1024 ** 2)
+        self.assertAlmostEqual(first["percent"], first["used"] * 100.0 / first["total"], places=0)
+        self.assertEqual(first["primary"], "NVIDIA GeForce RTX 5090")
+        self.assertFalse(first["partial"])
+
+    def test_vram_snapshot_reports_capacity_only_and_unavailable(self) -> None:
+        device = server._clean_vram_device("AMD Radeon RX 7800", None, 16 * 1024 ** 3, "windows")
+        with (
+            mock.patch.object(server, "IS_LINUX", False),
+            mock.patch.object(server, "IS_MACOS", False),
+            mock.patch.object(server, "IS_WINDOWS", True),
+            mock.patch.object(server, "_nvidia_smi_vram", return_value=[]),
+            mock.patch.object(server, "_windows_vram", return_value=[device]),
+        ):
+            result = server.vram_snapshot(force=True)
+        self.assertTrue(result["available"])
+        self.assertEqual(result["total"], 16 * 1024 ** 3)
+        self.assertIsNone(result["used"])
+        self.assertIsNone(result["percent"])
+
+        server.invalidate_vram_cache()
+        with (
+            mock.patch.object(server, "IS_LINUX", True),
+            mock.patch.object(server, "IS_MACOS", False),
+            mock.patch.object(server, "IS_WINDOWS", False),
+            mock.patch.object(server, "_nvidia_smi_vram", return_value=[]),
+            mock.patch.object(server, "_linux_sysfs_vram", return_value=[]),
+        ):
+            missing = server.vram_snapshot(force=True)
+        self.assertFalse(missing["available"])
+        self.assertEqual(missing["devices"], [])
+        self.assertIn("No GPU memory source", missing["error"])
+
+    def test_vram_endpoint_requires_token_and_returns_snapshot(self) -> None:
+        fixture = {
+            "available": True,
+            "total": 8 * 1024 ** 3,
+            "used": 2 * 1024 ** 3,
+            "percent": 25.0,
+            "devices": [{"name": "Test GPU", "used": 2 * 1024 ** 3, "total": 8 * 1024 ** 3, "percent": 25.0}],
+            "primary": "Test GPU",
+            "partial": False,
+            "source": "test",
+            "error": None,
+        }
+        old_token = server.TOKEN
+        server.TOKEN = "test-token"
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_port}/api/vram"
+            with mock.patch.object(server, "vram_snapshot", return_value=fixture) as snapshot:
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    urllib.request.urlopen(urllib.request.Request(url), timeout=5)
+                self.assertEqual(denied.exception.code, 401)
+                request = urllib.request.Request(
+                    url, headers={"X-Orqella-Module-Token": "test-token"}
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    status = response.status
+                    payload = json.load(response)
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["devices"][0]["name"], "Test GPU")
+                self.assertEqual(payload["percent"], 25.0)
+                snapshot.assert_called_once()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+            server.TOKEN = old_token
 
 
 class SystemdTests(unittest.TestCase):

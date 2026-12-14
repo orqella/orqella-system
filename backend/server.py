@@ -6,7 +6,9 @@ import hmac
 import json
 import os
 import platform
+import plistlib
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -1307,6 +1309,512 @@ Get-NetTCPConnection -ErrorAction Stop | ForEach-Object {
     return _portable_network_result(rows, include_local, limit, "windows")
 
 
+# =============================================================================
+# GPU memory (VRAM)
+# =============================================================================
+#
+# There is no single cross-platform API for dedicated GPU memory. Query the
+# best native source per platform and merge the results:
+# - NVIDIA: nvidia-smi (Linux, Windows, macOS; handles multiple GPUs and MIG).
+# - Linux AMD/other DRM cards: sysfs mem_info_vram_* plus lspci for the name.
+# - macOS: IOAccelerator PerformanceStatistics via ioreg, then system_profiler.
+# - Windows: Win32_VideoController plus the 64-bit display-class registry size,
+#   with GPU Adapter Memory performance counters for usage when available.
+
+MIB = 1024 * 1024
+_VRAM_CACHE: dict = {"at": 0.0, "ttl": 0.0, "value": None}
+_VRAM_LOCK = threading.Lock()
+_VRAM_TTL = 2.5
+_VRAM_MISS_TTL = 15.0
+_PCI_SLOT_RE = re.compile(r"^[0-9A-Fa-f]{2,8}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]$")
+
+
+def _clean_vram_name(value) -> str:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
+    return re.sub(r"\s+", " ", text).strip()[:160] or "GPU"
+
+
+def _clean_vram_device(name, used, total, source, kind: str = "dedicated") -> dict | None:
+    try:
+        total = int(total or 0)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    used_value = None
+    if used is not None and not isinstance(used, bool):
+        try:
+            used_value = max(0, min(int(used), total))
+        except (TypeError, ValueError):
+            used_value = None
+    percent = round(used_value * 100.0 / total, 1) if used_value is not None else None
+    return {
+        "name": _clean_vram_name(name),
+        "used": used_value,
+        "total": total,
+        "percent": percent,
+        "source": str(source or ""),
+        "kind": kind,
+    }
+
+
+def _merge_vram_devices(*groups) -> list[dict]:
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for group in groups:
+        for device in group or []:
+            if not isinstance(device, dict) or not device.get("total"):
+                continue
+            key = _clean_vram_name(device.get("name")).lower()
+            existing = merged.get(key)
+            if existing is None:
+                merged[key] = device
+                order.append(key)
+                continue
+            if (device.get("used") is not None, device.get("total") or 0) > (
+                existing.get("used") is not None,
+                existing.get("total") or 0,
+            ):
+                merged[key] = device
+    devices = [merged[key] for key in order]
+    devices.sort(key=lambda item: (-int(item.get("total") or 0), str(item.get("name") or "").lower()))
+    return devices
+
+
+def _nvidia_smi_binary() -> str:
+    candidates = ["nvidia-smi"]
+    if IS_WINDOWS:
+        for root in (os.environ.get("ProgramFiles"), os.environ.get("SystemRoot")):
+            if root:
+                candidates.append(os.path.join(root, "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe"))
+                candidates.append(os.path.join(root, "System32", "nvidia-smi.exe"))
+    elif not IS_MACOS:
+        candidates.extend([
+            "/usr/bin/nvidia-smi",
+            "/usr/local/bin/nvidia-smi",
+            "/usr/lib/wsl/lib/nvidia-smi",
+        ])
+    for candidate in candidates:
+        if os.path.dirname(candidate):
+            if os.path.isfile(candidate):
+                return candidate
+        else:
+            found = shutil.which(candidate)
+            if found:
+                return found
+    return ""
+
+
+def _parse_nvidia_smi(text: str) -> list[dict]:
+    devices = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.rsplit(",", 2)]
+        if len(parts) != 3:
+            continue
+        name, total_text, used_text = parts
+        total_match = re.search(r"\d+(?:\.\d+)?", total_text)
+        if not total_match:
+            continue
+        total = int(round(float(total_match.group(0)))) * MIB
+        used = None
+        used_match = re.search(r"\d+(?:\.\d+)?", used_text)
+        if used_match:
+            used = int(round(float(used_match.group(0)))) * MIB
+        device = _clean_vram_device(name, used, total, "nvidia-smi")
+        if device:
+            devices.append(device)
+    return devices
+
+
+def _nvidia_smi_vram() -> list[dict]:
+    binary = _nvidia_smi_binary()
+    if not binary:
+        return []
+    rc, out, _err = run(
+        [
+            binary,
+            "--query-gpu=name,memory.total,memory.used",
+            "--format=csv,noheader,nounits",
+        ],
+        timeout=5,
+    )
+    if rc != 0:
+        return []
+    return _parse_nvidia_smi(out)
+
+
+def _lspci_gpu_name(slot: str) -> str:
+    if not slot or not _PCI_SLOT_RE.match(slot) or not have("lspci"):
+        return ""
+    env = sanitized_env()
+    env["LC_ALL"] = "C"
+    rc, out, _err = run(["lspci", "-s", slot, "-mm"], timeout=2, env=env)
+    if rc != 0 or not out.strip():
+        return ""
+    try:
+        fields = shlex.split(out.splitlines()[0])
+    except ValueError:
+        return ""
+    if len(fields) >= 4 and fields[3].strip():
+        return fields[3].strip()
+    if len(fields) >= 3:
+        return fields[2].strip()
+    return ""
+
+
+def _linux_sysfs_vram(root: Path | str = "/sys/class/drm", skip_nvidia: bool = False) -> list[dict]:
+    devices = []
+    try:
+        entries = sorted(Path(root).iterdir(), key=lambda path: path.name)
+    except OSError:
+        return devices
+    for entry in entries:
+        if not re.fullmatch(r"card\d+", entry.name):
+            continue
+        device = entry / "device"
+        try:
+            total = int((device / "mem_info_vram_total").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            continue
+        if total <= 0:
+            continue
+        used = None
+        try:
+            used = int((device / "mem_info_vram_used").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            pass
+        uevent_text = ""
+        try:
+            uevent_text = (device / "uevent").read_text(encoding="utf-8")
+        except OSError:
+            pass
+        uevent = {}
+        for line in uevent_text.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                uevent[key.strip()] = value.strip()
+        driver = uevent.get("DRIVER", "")
+        if skip_nvidia and driver.lower() == "nvidia":
+            continue
+        name = ""
+        try:
+            name = (device / "product_name").read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        if not name:
+            name = _lspci_gpu_name(uevent.get("PCI_SLOT_NAME", ""))
+        if not name:
+            vendor_id = uevent.get("PCI_ID", "").split(":")[0].lower()
+            vendor = {"1002": "AMD", "8086": "Intel", "10de": "NVIDIA"}.get(vendor_id)
+            if vendor:
+                name = f"{vendor} GPU ({entry.name})"
+            else:
+                name = f"{driver or 'GPU'} ({entry.name})"
+        result = _clean_vram_device(name, used, total, "sysfs")
+        if result:
+            devices.append(result)
+    return devices
+
+
+def _parse_size_bytes(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if value > 0 else None
+    if not isinstance(value, str):
+        return None
+    match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*([kmgt]?i?b?)", value, re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        number = float(match.group(1))
+    except ValueError:
+        return None
+    unit = match.group(2).lower()
+    factors = {
+        "": 1,
+        "b": 1,
+        "k": 1024,
+        "kb": 1024,
+        "kib": 1024,
+        "m": 1024 ** 2,
+        "mb": 1024 ** 2,
+        "mib": 1024 ** 2,
+        "g": 1024 ** 3,
+        "gb": 1024 ** 3,
+        "gib": 1024 ** 3,
+        "t": 1024 ** 4,
+        "tb": 1024 ** 4,
+        "tib": 1024 ** 4,
+    }
+    factor = factors.get(unit)
+    if not factor:
+        return None
+    return int(round(number * factor)) if number > 0 else None
+
+
+def _plist_number(perf: dict, *keys: str) -> int | None:
+    lowered = {str(key).lower(): value for key, value in perf.items()}
+    for key in keys:
+        value = lowered.get(key.lower())
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number >= 0:
+            return number
+    return None
+
+
+def _parse_ioreg_accelerators(raw, unified_total: int = 0) -> list[dict]:
+    try:
+        data = plistlib.loads(raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode())
+    except Exception:  # noqa: BLE001 - malformed ioreg output is non-fatal
+        return []
+    perf_nodes: list[tuple[dict, dict]] = []
+    seen: set[int] = set()
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            perf = node.get("PerformanceStatistics")
+            if isinstance(perf, dict):
+                perf_nodes.append((node, perf))
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    walk(item)
+
+    walk(data)
+    devices = []
+    for node, perf in perf_nodes:
+        name = ""
+        for key in ("model", "IORegistryEntryName", "IOClass"):
+            value = node.get(key)
+            if isinstance(value, bytes):
+                value = value.decode("utf-8", "replace")
+            if isinstance(value, str) and value.strip():
+                name = value.strip()
+                break
+        total = _plist_number(perf, "vramTotalBytes", "vramTotal")
+        used = _plist_number(
+            perf,
+            "vramUsedBytes",
+            "InUseSysMemoryBytes",
+            "AllocSystemMemoryBytes",
+            "AllocSystemMemory",
+            "AllocUnifiedMemory",
+        )
+        if total:
+            device = _clean_vram_device(name, used, total, "ioreg")
+        elif used is not None and unified_total > 0:
+            device = _clean_vram_device(name, used, unified_total, "ioreg-unified", kind="unified")
+        else:
+            device = None
+        if device:
+            devices.append(device)
+    return devices
+
+
+def _parse_macos_displays_json(text: str) -> list[dict]:
+    try:
+        payload = json.loads(str(text or "{}"))
+    except (TypeError, ValueError):
+        return []
+    displays = payload.get("SPDisplaysDataType") if isinstance(payload, dict) else None
+    if isinstance(displays, dict):
+        displays = [displays]
+    devices = []
+    for item in displays if isinstance(displays, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = (
+            item.get("sppci_model")
+            or item.get("_name")
+            or item.get("sppci_device_id")
+            or "GPU"
+        )
+        raw_total = (
+            item.get("spdisplays_vram")
+            or item.get("spdisplays_vram_shared")
+            or item.get("spdisplays_vram_dynamic")
+        )
+        total = _parse_size_bytes(raw_total)
+        device = _clean_vram_device(name, None, total, "system_profiler")
+        if device:
+            devices.append(device)
+    return devices
+
+
+def _macos_memory_total() -> int:
+    rc, out, _err = run(["sysctl", "-n", "hw.memsize"], timeout=2)
+    if rc == 0:
+        try:
+            return int(out.strip())
+        except ValueError:
+            pass
+    return 0
+
+
+def _macos_vram() -> list[dict]:
+    rc, out, _err = run(["ioreg", "-r", "-d", "1", "-c", "IOAccelerator", "-a"], timeout=5)
+    if rc == 0 and out:
+        devices = _parse_ioreg_accelerators(out, _macos_memory_total())
+        if devices:
+            return devices
+    rc, out, _err = run(["system_profiler", "SPDisplaysDataType", "-json"], timeout=8)
+    if rc == 0:
+        return _parse_macos_displays_json(out)
+    return []
+
+
+def _parse_windows_vram_json(text: str) -> list[dict]:
+    try:
+        payload = json.loads(str(text or "").strip() or "{}")
+    except (TypeError, ValueError):
+        return []
+    aggregate_used = None
+    if isinstance(payload, dict):
+        aggregate_used = payload.get("aggregateUsed", payload.get("AggregateUsed"))
+        items = payload.get("devices", payload.get("Devices", []))
+    else:
+        items = payload
+    if isinstance(items, dict):
+        items = [items]
+    devices = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        device = _clean_vram_device(
+            item.get("name") or item.get("Name") or "GPU",
+            item.get("used") if "used" in item else item.get("Used"),
+            item.get("total") if "total" in item else item.get("Total"),
+            "windows",
+        )
+        if device:
+            devices.append(device)
+    if len(devices) == 1 and devices[0]["used"] is None and aggregate_used is not None:
+        try:
+            used = int(aggregate_used)
+        except (TypeError, ValueError):
+            used = None
+        if used is not None:
+            devices[0] = _clean_vram_device(
+                devices[0]["name"], used, devices[0]["total"], "windows-perfcounter"
+            ) or devices[0]
+    return devices
+
+
+def _windows_vram(skip_nvidia: bool = False) -> list[dict]:
+    script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$skipNvidia = __SKIP_NVIDIA__
+$rows = @()
+$regSizes = @()
+$regRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+foreach ($key in Get-ChildItem -Path $regRoot) {
+  $props = Get-ItemProperty -Path $key.PSPath
+  $desc = [string]$props.DriverDesc
+  $qw = $props.'HardwareInformation.qwMemorySize'
+  if ($desc -and $qw) {
+    $regSizes += [pscustomobject]@{ name = $desc; total = [uint64]$qw }
+  }
+}
+foreach ($c in Get-CimInstance Win32_VideoController) {
+  $name = [string]$c.Name
+  if (-not $name) { continue }
+  if ($name -match 'Microsoft Basic Display|Remote Display|Virtual Display') { continue }
+  if ($skipNvidia -and $name -match 'NVIDIA') { continue }
+  [uint64]$total = 0
+  if ($null -ne $c.AdapterRAM) { $total = [uint64]$c.AdapterRAM }
+  foreach ($entry in $regSizes) {
+    if ($entry.name -eq $name -or $name -like ($entry.name + '*') -or $entry.name -like ($name + '*')) {
+      if ($entry.total -gt $total) { $total = $entry.total }
+    }
+  }
+  if ($total -gt 0) {
+    $rows += [pscustomobject]@{ name = $name; total = $total; used = $null; source = 'windows' }
+  }
+}
+$aggregateUsed = $null
+try {
+  $samples = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction Stop)
+  if ($samples.Count -gt 0) {
+    [uint64]$sum = 0
+    $seen = $false
+    foreach ($sample in $samples) {
+      if ($null -ne $sample.DedicatedUsage) {
+        $sum += [uint64]$sample.DedicatedUsage
+        $seen = $true
+      }
+    }
+    if ($seen) { $aggregateUsed = $sum }
+  }
+} catch {}
+[pscustomobject]@{ devices = $rows; aggregateUsed = $aggregateUsed } | ConvertTo-Json -Compress -Depth 4
+""".replace("__SKIP_NVIDIA__", "$true" if skip_nvidia else "$false")
+    rc, out, _err = run_powershell(script, timeout=20)
+    if rc != 0:
+        return []
+    return _parse_windows_vram_json(out)
+
+
+def invalidate_vram_cache() -> None:
+    with _VRAM_LOCK:
+        _VRAM_CACHE.update({"at": 0.0, "ttl": 0.0, "value": None})
+
+
+def vram_snapshot(force: bool = False) -> dict:
+    now = time.monotonic()
+    if not force:
+        with _VRAM_LOCK:
+            cached = _VRAM_CACHE.get("value")
+            if cached is not None and now - float(_VRAM_CACHE.get("at") or 0.0) < float(_VRAM_CACHE.get("ttl") or 0.0):
+                return cached
+    nvidia = _nvidia_smi_vram()
+    devices = [nvidia]
+    if IS_LINUX:
+        devices.append(_linux_sysfs_vram(skip_nvidia=bool(nvidia)))
+    elif IS_MACOS:
+        devices.append(_macos_vram())
+    elif IS_WINDOWS:
+        devices.append(_windows_vram(skip_nvidia=bool(nvidia)))
+    merged = _merge_vram_devices(*devices)
+    total = sum(int(device["total"]) for device in merged)
+    measured = [device for device in merged if device.get("used") is not None]
+    used = sum(int(device["used"]) for device in measured) if measured else None
+    percent = round(used * 100.0 / total, 1) if total > 0 and used is not None else None
+    result = {
+        "available": bool(merged),
+        "total": total,
+        "used": used,
+        "percent": percent,
+        "devices": merged,
+        "primary": merged[0]["name"] if merged else "",
+        "partial": bool(merged and measured and len(measured) != len(merged)),
+        "source": merged[0]["source"] if merged else "",
+        "error": None if merged else "No GPU memory source is available on this host.",
+    }
+    with _VRAM_LOCK:
+        _VRAM_CACHE.update({
+            "at": time.monotonic(),
+            "ttl": _VRAM_TTL if merged else _VRAM_MISS_TTL,
+            "value": result,
+        })
+    return result
+
 
 def service_action(scope: str, unit: str, action: str) -> tuple[dict, int]:
     """Perform a supported service action for the current platform."""
@@ -1625,6 +2133,9 @@ class Handler(BaseHTTPRequestHandler):
                 "service_scopes": service_scopes(),
                 "systemd": IS_LINUX and have("systemctl"),
             })
+
+        if parsed.path == "/api/vram":
+            return self._json(vram_snapshot())
 
         if parsed.path == "/api/network":
             if not network_available():

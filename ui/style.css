@@ -76,7 +76,7 @@ h2 {
 
 .metric-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
   gap: 9px;
 }
 .metric {
@@ -146,28 +146,6 @@ h2 {
   background: var(--bg-inset);
 }
 
-.machines {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 7px;
-}
-.machine {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  border: 1px solid var(--line);
-  background: var(--panel);
-  border-radius: 9px;
-  padding: 9px 10px;
-}
-.machine b { font-weight: 520; }
-.machine small {
-  display: block;
-  color: var(--muted);
-  font-size: 10px;
-  margin-top: 2px;
-}
 .dot {
   width: 6px;
   height: 6px;
@@ -266,7 +244,6 @@ footer .dot {
 .module.compact .section { margin-top: 14px; }
 
 @media (max-width: 900px) {
-  .metric-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .split { grid-template-columns: 1fr; }
 }
 @media (max-width: 560px) {

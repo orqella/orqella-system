@@ -14,19 +14,36 @@
   <a href="https://orqella.io/docs/">Documentation</a>
 </p>
 
-![The System page showing host metrics, CPU cores, connected machines, storage, interfaces, and the Network Universe](docs/screenshot.png)
+![The System page showing host metrics, CPU cores, storage, interfaces, and the Network Universe](docs/screenshot.png)
 
-Live host metrics plus two cross-platform diagnostics backed by a sidecar:
+Live host metrics plus cross-platform diagnostics backed by a sidecar:
 
+- **VRAM** — GPU memory usage as a main metric, queried with the best native
+  source for the host platform.
 - **Network Universe** — live TCP/UDP sockets enriched with process and remote
   endpoint data (TCP on Windows).
 - **System services** — a searchable service browser with platform-native
   actions where they are safe.
 
 The core CPU, memory, storage, thermal, GPU, battery, and network-interface
-views use the host `system.metrics` API. The sidecar is used only for the
-network and service probes. If the sidecar cannot start, those two sections
-stay hidden and the metric views continue to work.
+views use the host `system.metrics` API. The sidecar adds VRAM, network, and
+service probes. If the sidecar cannot start, those sections stay hidden or
+unavailable and the other metric views continue to work.
+
+## VRAM and overview
+
+VRAM is shown on the System page and overview card. The sidecar looks for
+`nvidia-smi` first, then falls back to platform-native sources: Linux DRM sysfs
+for AMD and other DRM cards, macOS `IOAccelerator` performance statistics with
+`system_profiler` as a capacity-only fallback, and Windows
+`Win32_VideoController` plus 64-bit registry memory sizes and GPU performance
+counters where available. Multiple GPUs are listed individually and summed for
+the main metric; capacity-only sources report total VRAM when live usage is not
+exposed.
+
+The module only reports the selected machine. The overview card can be
+customized in **Settings → Modules → System** to show or hide CPU, memory, VRAM,
+swap, load, uptime, and processes.
 
 ## Platform support
 

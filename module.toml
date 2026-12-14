@@ -1,7 +1,7 @@
 schema = 1
 id = "system"
 name = "System"
-version = "0.3.7"
+version = "0.3.8"
 api_version = "1"
 description = "Live host metrics, the Network Universe, and system services."
 entry = "ui/index.html"
@@ -9,7 +9,7 @@ overview = "ui/overview.html"
 overview_default = true
 icon = "ui/icon.svg"
 node_scope = "node"
-permissions = ["node.metrics", "nodes.read", "backend", "agent"]
+permissions = ["node.metrics", "backend", "agent"]
 
 [ui]
 surface = "page"
@@ -71,12 +71,6 @@ label = "Show batteries"
 default = true
 
 [[config.fields]]
-key = "show_machines"
-type = "boolean"
-label = "Show connected machines"
-default = true
-
-[[config.fields]]
 key = "compact"
 type = "boolean"
 label = "Compact layout"
@@ -108,3 +102,45 @@ default = 90
 min = 1
 max = 100
 step = 1
+
+[[config.fields]]
+key = "overview_show_cpu"
+type = "boolean"
+label = "Overview: CPU"
+default = true
+
+[[config.fields]]
+key = "overview_show_memory"
+type = "boolean"
+label = "Overview: Memory"
+default = true
+
+[[config.fields]]
+key = "overview_show_vram"
+type = "boolean"
+label = "Overview: VRAM"
+default = true
+
+[[config.fields]]
+key = "overview_show_swap"
+type = "boolean"
+label = "Overview: Swap"
+default = false
+
+[[config.fields]]
+key = "overview_show_load"
+type = "boolean"
+label = "Overview: Load"
+default = true
+
+[[config.fields]]
+key = "overview_show_uptime"
+type = "boolean"
+label = "Overview: Uptime"
+default = false
+
+[[config.fields]]
+key = "overview_show_processes"
+type = "boolean"
+label = "Overview: Processes"
+default = false

@@ -46,9 +46,15 @@ h1 {
 
 .metrics {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
   gap: 7px;
   margin-top: 18px;
+}
+.metrics .empty {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
 }
 .metrics div {
   background: var(--panel);
@@ -79,7 +85,3 @@ footer {
   font-size: 10px;
 }
 footer span:last-child { text-align: right; }
-
-@media (max-width: 520px) {
-  .metrics { grid-template-columns: repeat(2, 1fr); }
-}

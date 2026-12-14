@@ -1,6 +1,6 @@
 (() => {
   const $ = (id) => document.getElementById(id);
-  const defaults = { refresh_ms: 3000, show_cores: true, show_disks: true, show_network: true, show_temperatures: true, show_gpus: true, show_batteries: true, show_machines: true, compact: false, cpu_warn: 85, memory_warn: 85, disk_warn: 90 };
+  const defaults = { refresh_ms: 3000, show_cores: true, show_disks: true, show_network: true, show_temperatures: true, show_gpus: true, show_batteries: true, compact: false, cpu_warn: 85, memory_warn: 85, disk_warn: 90 };
   let context = { node: { id: "local", name: "local" }, config: {} };
   let cfg = { ...defaults };
   let timer = null;
@@ -11,10 +11,15 @@
   const warnClass = (value, threshold) => value >= threshold ? "bad" : value >= threshold * .8 ? "warn" : "";
   const setMeter = (id, value, threshold) => { const bar=$(id); bar.style.width=`${Math.min(100,value||0)}%`; bar.style.background = value >= threshold ? "var(--red)" : value >= threshold*.8 ? "var(--amber)" : ""; };
   const nodeLabel = () => context.node?.name || "local";
+  const backendRequest = (path, method = "GET", body) =>
+    window.orqella.call("backend.request", body === undefined ? { method, path } : { method, path, body });
 
   async function tick() {
     try {
-      const m = await window.orqella.call("system.metrics", { node: context.node?.id || "local" });
+      const [m, vram] = await Promise.all([
+        window.orqella.call("system.metrics", { node: context.node?.id || "local" }),
+        backendRequest("/api/vram").catch(() => null),
+      ]);
       $("host").textContent = m.hostname;
       $("node-label").textContent = nodeLabel() === m.hostname ? "" : nodeLabel();
       $("cpu-value").textContent = pct(m.cpu_percent);
@@ -26,6 +31,7 @@
       $("mem-value").className = warnClass(memPct, cfg.memory_warn);
       setMeter("mem-bar", memPct, cfg.memory_warn);
       $("mem-detail").textContent = `${bytes(m.memory_used)} of ${bytes(m.memory_total)}`;
+      renderVram(vram);
       const swapPct = m.swap_percent || 0;
       $("swap-value").textContent = m.swap_total ? pct(swapPct) : "none";
       $("swap-bar").style.width = `${Math.min(100,swapPct)}%`;
@@ -46,9 +52,38 @@
       renderTemps(m.temperatures || []);
       renderGpus(m.gpus || []);
       renderBatteries(m.batteries || []);
-      if (cfg.show_machines) { try { renderMachines(await window.orqella.call("nodes.list")); } catch { renderMachines([]); } }
     } catch (error) {
       $("health").classList.remove("ok"); $("health").innerHTML = "<span></span><b>Offline</b>"; $("captured").textContent = error.message || "unable to reach node";
+    }
+  }
+
+  function renderVram(vram) {
+    const value = $("vram-value"), detail = $("vram-detail"), bar = $("vram-bar");
+    if (!value || !detail || !bar) return;
+    const devices = Array.isArray(vram?.devices) ? vram.devices : [];
+    const total = Number(vram?.total) || 0;
+    if (!vram?.available || total <= 0) {
+      value.textContent = "–";
+      value.className = "";
+      bar.style.width = "0%";
+      bar.style.background = "";
+      detail.textContent = "unavailable on this host";
+      detail.title = vram?.error || "";
+      return;
+    }
+    const label = devices.length === 1 ? devices[0].name : devices.length > 1 ? `${devices.length} GPUs` : "";
+    detail.title = devices.map(d => `${d.name}: ${d.used != null ? `${bytes(d.used)} / ` : ""}${bytes(d.total)}`).join("\n");
+    if (vram.percent != null && vram.used != null) {
+      value.textContent = pct(vram.percent);
+      value.className = warnClass(vram.percent, cfg.memory_warn);
+      setMeter("vram-bar", vram.percent, cfg.memory_warn);
+      detail.textContent = `${bytes(vram.used)} of ${bytes(total)}${label ? ` · ${label}` : ""}`;
+    } else {
+      value.textContent = bytes(total);
+      value.className = "";
+      bar.style.width = "0%";
+      bar.style.background = "";
+      detail.textContent = `total${label ? ` · ${label}` : ""} · usage unavailable`;
     }
   }
 
@@ -57,11 +92,6 @@
     if (section.hidden) return;
     $("core-summary").textContent = `${cores.length} cores · avg ${pct(cores.reduce((a,b)=>a+b,0)/cores.length)}`;
     $("cores").innerHTML = cores.map((value,index) => { const load=Math.round(Math.max(8,Math.min(90,value))); return `<div class="core" title="Core ${index}: ${pct(value)}" style="background:color-mix(in srgb,var(--mint) ${load}%,var(--bg-inset));color:${value>70?'var(--accent-ink)':'var(--ink)'}">${index}</div>`; }).join("");
-  }
-  function renderMachines(nodes) {
-    const section=$("machines-section"); section.hidden = !cfg.show_machines;
-    if (section.hidden) return;
-    $("machines").innerHTML = nodes.length ? nodes.map(n => `<div class="machine"><div><b>${escape(n.name)}</b><small>${n.local?"this machine":`${n.latency_ms||0} ms`}</small></div><span class="dot ${n.online?"online":""}"></span></div>`).join("") : `<div class="empty">No machines configured.</div>`;
   }
   function renderDisks(disks, threshold) {
     const section=$("disks-section"); section.hidden = !cfg.show_disks || !disks.length;
