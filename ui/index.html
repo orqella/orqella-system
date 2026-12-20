@@ -17,6 +17,13 @@
       <span class="muted" id="node-label">local</span>
       <div class="status" id="health"><span></span><b>Connecting</b></div>
     </header>
+    <section class="section" id="machine-tools" hidden>
+      <div class="row wrap">
+        <button class="button" id="choose-machine" aria-haspopup="dialog">Choose machine</button>
+        <button class="button ghost" id="compare-storage" hidden>Compare storage</button>
+      </div>
+      <div id="machine-summary" class="stack" aria-live="polite"></div>
+    </section>
 
     <section class="metric-grid">
       <article class="metric"><div class="metric-head"><span>CPU</span><strong id="cpu-value">–</strong></div><div class="meter"><i id="cpu-bar"></i></div><p class="muted" id="cpu-detail">–</p></article>

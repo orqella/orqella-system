@@ -19,6 +19,27 @@ import server  # noqa: E402
 
 
 class EndpointParsingTests(unittest.TestCase):
+    def test_instance_summary_is_authenticated_fixed_and_path_free(self) -> None:
+        with mock.patch.object(server, "TOKEN", "fixture"), tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "DATA_DIR", Path(tmp)), \
+                server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as httpd:
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{httpd.server_port}/api/instances/disk.summary.v1"
+                headers = {"X-Orqella-Module-Token": "fixture", "Content-Type": "application/json"}
+                for payload, auth, status in [(b"{}", {}, 401), (b'{"path":"/"}', headers, 400)]:
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        urllib.request.urlopen(urllib.request.Request(url, payload, auth), timeout=5)
+                    self.assertEqual(error.exception.code, status)
+                with urllib.request.urlopen(urllib.request.Request(url, b"{}", headers), timeout=5) as response:
+                    result = json.load(response)
+                self.assertEqual(set(result), {"total", "free"})
+                self.assertGreaterEqual(result["total"], result["free"])
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=5)
+
     def test_linux_endpoints(self) -> None:
         self.assertEqual(server._split_endpoint("1.2.3.4:443"), ("1.2.3.4", 443))
         self.assertEqual(server._split_endpoint("[::1]:8080"), ("::1", 8080))

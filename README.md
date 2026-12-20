@@ -41,9 +41,20 @@ counters where available. Multiple GPUs are listed individually and summed for
 the main metric; capacity-only sources report total VRAM when live usage is not
 exposed.
 
-The module only reports the selected machine. The overview card can be
+Live metrics and diagnostics report only the selected machine. The overview card can be
 customized in **Settings → Modules → System** to show or hide CPU, memory, VRAM,
 swap, load, uptime, and processes.
+
+## Comparing storage across machines
+
+Install this version on hosts that support module instances. Use the page's
+machine picker to switch, or **Compare storage** to see free and total bytes
+on the volume containing each installation's Orqella data. The source needs
+`instances.read` and `instances.query`; each sharing destination needs
+`backend` and `instances.export:disk.summary.v1`. Review these separately in
+Settings → Modules. No paths or file names are exported. Unavailable or
+unshared machines do not block other results. Select a result to open that
+machine's System page after confirmation.
 
 ## Platform support
 

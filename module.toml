@@ -1,7 +1,7 @@
 schema = 1
 id = "system"
 name = "System"
-version = "0.3.9"
+version = "0.3.10"
 api_version = "1"
 description = "Live host metrics, the Network Universe, and system services."
 entry = "ui/index.html"
@@ -9,7 +9,15 @@ overview = "ui/overview.html"
 overview_default = true
 icon = "ui/icon.svg"
 node_scope = "node"
-permissions = ["node.metrics", "backend", "agent"]
+permissions = ["node.metrics", "backend", "agent", "instances.read", "instances.query", "instances.export:disk.summary.v1"]
+
+[instances]
+navigation = 1
+
+[[instances.exports]]
+name = "disk.summary.v1"
+kind = "query"
+output = { total = "number", free = "number" }
 
 [ui]
 surface = "page"

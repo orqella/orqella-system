@@ -2209,6 +2209,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "unauthorized"}, 401)
         parsed = urlparse(self.path)
         body = self._read_json()
+        if parsed.path == "/api/instances/disk.summary.v1":
+            if body != {}:
+                raise ValueError("disk summary takes no arguments")
+            usage = shutil.disk_usage(DATA_DIR)
+            return self._json({"total": usage.total, "free": usage.free})
         if parsed.path in ("/api/services/action", "/api/systemd/action"):
             scope = str(body.get("scope") or (service_scopes()[0] if service_scopes() else "user"))
             unit = str(body.get("unit") or "")

@@ -110,8 +110,71 @@
   function renderBatteries(batteries) { const section=$("batteries-section"); section.hidden=!cfg.show_batteries||!batteries.length; if(section.hidden)return; $("batteries").innerHTML=batteries.map(b=>`<span class="pill">${escape(b.name)} <b>${b.percent!=null?`${Math.round(b.percent)}%`:"–"}</b> ${escape(b.status)}</span>`).join(""); }
   const escape = (value) => String(value ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
+  let comparison = 0;
+  function instanceControls(ctx) {
+    const enabled = ctx.instances?.navigation === 1;
+    const canCompare = enabled && ["instances.read", "instances.query"].every(name => ctx.module.granted_permissions.includes(name));
+    $("machine-tools").hidden = !enabled;
+    $("choose-machine").disabled = !!ctx.paused;
+    $("compare-storage").hidden = !canCompare;
+    $("compare-storage").disabled = !!ctx.paused;
+    if (!canCompare || ctx.paused) {
+      comparison++;
+      $("machine-summary").replaceChildren();
+    }
+  }
+  $("choose-machine").onclick = () => window.orqella.call("instances.pick").catch(() => {
+    $("machine-summary").textContent = "Could not switch machines.";
+  });
+  $("compare-storage").onclick = async () => {
+    const generation = ++comparison;
+    const summary = $("machine-summary");
+    summary.textContent = "Looking for machines…";
+    try {
+      const machines = await window.orqella.call("instances.list");
+      if (generation !== comparison) return;
+      summary.textContent = machines.length ? "Storage on the volume containing Orqella data" : "No machines selected.";
+      const pending = machines.map(machine => {
+        const row = document.createElement("div");
+        const name = document.createElement(machine.current ? "strong" : "button");
+        name.textContent = machine.name;
+        if (!machine.current) {
+          name.className = "button ghost";
+          name.disabled = machine.state !== "online";
+          name.onclick = () => window.orqella.call("instances.open", { ref: machine.ref }).catch(() => {
+            result.textContent = " · Unavailable. Refresh the comparison.";
+          });
+        }
+        const result = document.createElement("span");
+        result.textContent = " · Checking…";
+        row.append(name, result);
+        summary.append(row);
+        return { machine, result };
+      });
+      async function worker() {
+        while (generation === comparison && pending.length) {
+          const { machine, result } = pending.shift();
+          if (machine.state !== "online") {
+            result.textContent = " · Unavailable";
+            continue;
+          }
+          try {
+            const disk = machine.current
+              ? await backendRequest("/api/instances/disk.summary.v1", "POST", {})
+              : await window.orqella.call("instances.query", { ref: machine.ref, operation: "disk.summary.v1" });
+            result.textContent = ` · ${bytes(disk.free)} free of ${bytes(disk.total)}`;
+          } catch { result.textContent = " · Unavailable or not shared"; }
+        }
+      }
+      await Promise.all([worker(), worker(), worker()]);
+    } catch {
+      if (generation === comparison) summary.textContent = "Machine list unavailable.";
+    }
+  };
+  window.orqella.onContext?.(instanceControls);
   window.orqella.ready((ctx) => {
     context = ctx; cfg = { ...defaults, ...(ctx.config || {}) };
+    instanceControls(ctx);
     $("node-label").textContent = nodeLabel();
     tick();
     const interval = Math.max(1000, Number(cfg.refresh_ms) || 3000);
