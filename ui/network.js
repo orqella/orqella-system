@@ -1484,14 +1484,16 @@ function closeNetworkView() {
 
   let wired = false;
   let pollStarted = false;
-  async function boot(attempt = 0) {
+  async function boot(current, attempt = 0) {
+    if (!current()) return;
     if (!wired) { wireNetwork(); wired = true; }
     const section = document.getElementById("networkUniverse");
     let platform = null;
     try { platform = await backendRequest("/api/platform"); } catch {}
+    if (!current()) return;
     if (!platform) {
       if (attempt < 10) {
-        setTimeout(() => boot(attempt + 1), Math.min(2000, 500 + attempt * 250));
+        setTimeout(() => boot(current, attempt + 1), Math.min(2000, 500 + attempt * 250));
         return;
       }
       if (section) section.hidden = true;
@@ -1517,5 +1519,8 @@ function closeNetworkView() {
     }
   }
 
-  window.orqella.ready(() => boot());
+  window.systemHelper(boot, () => {
+    document.getElementById("networkUniverse").hidden = true;
+    closeNetworkView();
+  });
 })();

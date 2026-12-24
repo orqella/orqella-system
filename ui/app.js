@@ -3,7 +3,6 @@
   const defaults = { refresh_ms: 3000, show_cores: true, show_disks: true, show_network: true, show_temperatures: true, show_gpus: true, show_batteries: true, compact: false, cpu_warn: 85, memory_warn: 85, disk_warn: 90 };
   let context = { node: { id: "local", name: "local" }, config: {} };
   let cfg = { ...defaults };
-  let timer = null;
   const pct = (n) => `${Math.round(n || 0)}%`;
   const bytes = (n) => { const u=["B","KiB","MiB","GiB","TiB"]; let v=Number(n)||0,i=0; while(v>=1024&&i<u.length-1){v/=1024;i++;} return `${v.toFixed(i?1:0)} ${u[i]}`; };
   const rate = (n) => `${bytes(n)}/s`;
@@ -14,12 +13,7 @@
   const backendRequest = (path, method = "GET", body) =>
     window.orqella.call("backend.request", body === undefined ? { method, path } : { method, path, body });
 
-  async function tick() {
-    try {
-      const [m, vram] = await Promise.all([
-        window.orqella.call("system.metrics", { node: context.node?.id || "local" }),
-        backendRequest("/api/vram").catch(() => null),
-      ]);
+  function renderMetrics(m) {
       $("host").textContent = m.hostname;
       $("node-label").textContent = nodeLabel() === m.hostname ? "" : nodeLabel();
       $("cpu-value").textContent = pct(m.cpu_percent);
@@ -31,7 +25,6 @@
       $("mem-value").className = warnClass(memPct, cfg.memory_warn);
       setMeter("mem-bar", memPct, cfg.memory_warn);
       $("mem-detail").textContent = `${bytes(m.memory_used)} of ${bytes(m.memory_total)}`;
-      renderVram(vram);
       const swapPct = m.swap_percent || 0;
       $("swap-value").textContent = m.swap_total ? pct(swapPct) : "none";
       $("swap-bar").style.width = `${Math.min(100,swapPct)}%`;
@@ -52,9 +45,6 @@
       renderTemps(m.temperatures || []);
       renderGpus(m.gpus || []);
       renderBatteries(m.batteries || []);
-    } catch (error) {
-      $("health").classList.remove("ok"); $("health").innerHTML = "<span></span><b>Offline</b>"; $("captured").textContent = error.message || "unable to reach node";
-    }
   }
 
   function renderVram(vram) {
@@ -67,7 +57,7 @@
       value.className = "";
       bar.style.width = "0%";
       bar.style.background = "";
-      detail.textContent = "unavailable on this host";
+      detail.textContent = vram.reason;
       detail.title = vram?.error || "";
       return;
     }
@@ -172,13 +162,19 @@
     }
   };
   window.orqella.onContext?.(instanceControls);
-  window.orqella.ready((ctx) => {
-    context = ctx; cfg = { ...defaults, ...(ctx.config || {}) };
-    instanceControls(ctx);
-    $("node-label").textContent = nodeLabel();
-    tick();
-    const interval = Math.max(1000, Number(cfg.refresh_ms) || 3000);
-    if (timer) clearInterval(timer);
-    timer = setInterval(() => { if (!document.hidden) tick(); }, interval);
+  window.systemReadings({
+    render: renderMetrics,
+    vram: renderVram,
+    status(message) {
+      $("health").classList.remove("ok");
+      $("health").textContent = message;
+    },
+    configure(ctx) {
+      context = ctx; cfg = { ...defaults, ...(ctx.config || {}) };
+      instanceControls(ctx);
+      $("helperNotice").hidden = ctx.module?.granted_permissions?.includes("backend") !== false;
+      $("node-label").textContent = nodeLabel();
+      return Math.max(1000, Number(cfg.refresh_ms) || 3000);
+    },
   });
 })();

@@ -1,4 +1,6 @@
 * { box-sizing: border-box; }
+#vram { overflow-wrap: anywhere; }
+#vram:not(:empty) { font-size: clamp(13px, 4vw, 21px); }
 
 body {
   margin: 0;

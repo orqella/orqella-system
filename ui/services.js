@@ -268,11 +268,13 @@
   }
 
   let wired = false;
-  async function boot(attempt = 0) {
+  async function boot(current, attempt = 0) {
+    if (!current()) return;
     if (!wired) { wire(); wired = true; }
     const details = $("servicesControl");
     try {
       const platform = await backendRequest("/api/platform");
+      if (!current()) return;
       state.available = !!platform.services;
       state.manager = platform.service_manager || "services";
       state.scopes = platform.service_scopes?.length ? platform.service_scopes : ["user"];
@@ -280,8 +282,9 @@
       applyScopes();
     } catch (error) {
       // The sidecar can still be starting when the page first mounts.
+      if (!current()) return;
       if (attempt < 10) {
-        setTimeout(() => boot(attempt + 1), Math.min(2000, 500 + attempt * 250));
+        setTimeout(() => boot(current, attempt + 1), Math.min(2000, 500 + attempt * 250));
         return;
       }
       state.available = false;
@@ -289,5 +292,8 @@
     details.hidden = !state.available;
   }
 
-  window.orqella.ready(() => boot());
+  window.systemHelper(boot, () => {
+    state.available = false;
+    $("servicesControl").hidden = true;
+  });
 })();

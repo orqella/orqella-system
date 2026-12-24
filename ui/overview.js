@@ -23,7 +23,6 @@
   ];
   let context = { node: { name: "local" }, config: {} };
   let cfg = { ...defaults };
-  let timer = null;
 
   const setMetric = (id, value, title = "") => {
     const el = $(id);
@@ -41,15 +40,8 @@
       : `<p class="empty">No metrics selected. Choose them in Settings → Modules → System.</p>`;
   }
 
-  const tick = async () => {
-    try {
-      const vramEnabled = cfg.overview_show_vram !== false;
-      const [m, vram] = await Promise.all([
-        window.orqella.call("system.metrics", { node: context.node?.id || "local" }),
-        vramEnabled
-          ? window.orqella.call("backend.request", { method: "GET", path: "/api/vram" }).catch(() => null)
-          : Promise.resolve(null),
-      ]);
+  window.systemReadings({
+    render(m) {
       $("host").textContent = m.hostname;
       $("node").textContent = context.node?.name || "local";
       setMetric("cpu", pct(m.cpu_percent), `${m.cpu_count || "?"} logical cores`);
@@ -59,7 +51,14 @@
       setMetric("load", loadSupported ? (m.load_one || 0).toFixed(2) : "–", loadSupported ? `${(m.load_one || 0).toFixed(2)} · ${(m.load_five || 0).toFixed(2)} · ${(m.load_fifteen || 0).toFixed(2)}` : "");
       setMetric("uptime", uptime(m.uptime_secs), m.kernel || m.os || "");
       setMetric("processes", m.processes ?? "–");
-      if (vramEnabled) {
+      const memDetail = cfg.overview_show_memory !== false
+        ? ` · ${bytes(m.memory_used)} / ${bytes(m.memory_total)}`
+        : "";
+      $("updated").textContent = `updated ${new Date(m.captured_at).toLocaleTimeString()}${memDetail}`;
+      $("state").textContent = "live"; $("state").classList.add("ok");
+    },
+    vram(vram) {
+      if (cfg.overview_show_vram !== false) {
         if (vram?.available && Number(vram.total) > 0) {
           const devices = Array.isArray(vram.devices) ? vram.devices : [];
           const label = devices.length === 1 ? devices[0].name : devices.length > 1 ? `${devices.length} GPUs` : "";
@@ -69,27 +68,23 @@
             setMetric("vram", bytes(vram.total), `usage unavailable${label ? ` · ${label}` : ""}`);
           }
         } else {
-          setMetric("vram", "–", vram?.error || "unavailable");
+          setMetric("vram", vram.reason, vram.error || vram.reason);
         }
       }
-      const memDetail = cfg.overview_show_memory !== false
-        ? ` · ${bytes(m.memory_used)} / ${bytes(m.memory_total)}`
-        : "";
-      $("updated").textContent = `updated ${new Date(m.captured_at).toLocaleTimeString()}${memDetail}`;
-      $("state").textContent = "live"; $("state").classList.add("ok");
-    } catch (error) {
-      $("state").textContent = "offline"; $("state").classList.remove("ok");
-      $("updated").textContent = error.message;
-    }
-  };
-
-  window.orqella.ready((ctx) => {
-    context = ctx;
-    cfg = { ...defaults, ...(ctx.config || {}) };
-    renderMetrics();
-    $("node").textContent = context.node?.name || "local";
-    tick();
-    if (timer) clearInterval(timer);
-    timer = setInterval(() => { if (!document.hidden) tick(); }, 5000);
+    },
+    status(message) {
+      $("state").textContent = message;
+      $("state").classList.remove("ok");
+    },
+    configure(ctx) {
+      context = ctx;
+      const next = { ...defaults, ...(ctx.config || {}) };
+      if (!$("metrics").childElementCount || METRICS.some(item => next[item.key] !== cfg[item.key])) {
+        cfg = next;
+        renderMetrics();
+      }
+      $("node").textContent = context.node?.name || "local";
+      return 5000;
+    },
   });
 })();
